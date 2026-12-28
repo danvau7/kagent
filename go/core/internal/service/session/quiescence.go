@@ -34,7 +34,7 @@ func (w *ActorWorkflow) Start(ctx context.Context) error {
 	// Keep worker handoffs distinct from settlement hints for attribution.
 	handoff := make(chan struct{}, 1)
 	var workers sync.WaitGroup
-	workers.Go(func() { w.runResumeRecoveries(ctx) })
+	workers.Go(func() { w.RunResumeRecoveries(ctx) })
 	for range 4 {
 		workers.Go(func() {
 			timer := time.NewTimer(w.recoveryInterval)

@@ -27,15 +27,46 @@ import (
 // listener of the same Service, or between the Service's .svc name and its
 // clusterDomain name.
 func ActorEgressPolicy(atespace string, destinations []string, credentials []egress.Credential, controlPlaneURL, clusterDomain string) (*ateapipb.EgressPolicy, error) {
+	return runtimeEgressPolicy(atespace, destinations, credentials, controlPlaneURL, "", clusterDomain)
+}
+
+func runtimeEgressPolicy(atespace string, destinations []string, credentials []egress.Credential, controlPlaneURL, gatewayURL, clusterDomain string) (*ateapipb.EgressPolicy, error) {
 	access, err := egress.CanonicalAccess(destinations, credentials, nil)
 	if err != nil {
 		return nil, err
 	}
-	onControlPlane, err := controlPlaneHostMatcher(controlPlaneURL, clusterDomain)
+	onControlPlane, err := runtimeOriginMatcher(controlPlaneURL, gatewayURL, clusterDomain)
 	if err != nil {
 		return nil, err
 	}
 	return originEgressPolicy(atespace, access, onControlPlane)
+}
+
+// runtimeOriginMatcher preserves control-plane host aliases and limits the
+// separate gateway to its configured origin and Kubernetes DNS alias.
+func runtimeOriginMatcher(controlPlaneURL, gatewayURL, clusterDomain string) (func(string) bool, error) {
+	controlPlane, err := controlPlaneHostMatcher(controlPlaneURL, clusterDomain)
+	if err != nil {
+		return nil, err
+	}
+	if gatewayURL == "" {
+		return controlPlane, nil
+	}
+	gateway, err := egress.ParseOrigin(gatewayURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid runtime gateway origin: %w", err)
+	}
+	gatewayHost, err := controlPlaneHostMatcher(gatewayURL, clusterDomain)
+	if err != nil {
+		return nil, err
+	}
+	return func(raw string) bool {
+		if controlPlane(raw) {
+			return true
+		}
+		origin, err := egress.ParseOrigin(raw)
+		return err == nil && origin.Scheme == gateway.Scheme && origin.Port() == gateway.Port() && gatewayHost(raw)
+	}, nil
 }
 
 // controlPlaneHostMatcher reports whether an origin is on the control plane's
@@ -140,11 +171,12 @@ func tokenExchangeSource(exchange *egress.TokenExchange) *ateapipb.TokenExchange
 type defaultEgressPolicyCompiler struct {
 	access          egress.Access
 	controlPlaneURL string
+	gatewayURL      string
 	clusterDomain   string
 }
 
 func (c defaultEgressPolicyCompiler) Compile(_ context.Context, input egresspolicy.Input, policy *ateapipb.EgressPolicy) error {
-	base, err := ActorEgressPolicy(input.Atespace, c.access.Destinations, c.access.Credentials, c.controlPlaneURL, c.clusterDomain)
+	base, err := runtimeEgressPolicy(input.Atespace, c.access.Destinations, c.access.Credentials, c.controlPlaneURL, c.gatewayURL, c.clusterDomain)
 	if err != nil {
 		return err
 	}
@@ -155,9 +187,9 @@ func (c defaultEgressPolicyCompiler) Compile(_ context.Context, input egresspoli
 // compileActorEgressPolicy runs the built-in compiler, then each extension.
 // Extensions may change anything; the result must still validate, and with
 // any extension every tokenPassthrough target must end bound.
-func compileActorEgressPolicy(ctx context.Context, atespace string, access egress.Access, controlPlaneURL, clusterDomain string, compilers []egresspolicy.Compiler) (*ateapipb.EgressPolicy, error) {
+func compileActorEgressPolicy(ctx context.Context, atespace string, access egress.Access, controlPlaneURL, clusterDomain string, compilers []egresspolicy.Compiler, gatewayURL string) (*ateapipb.EgressPolicy, error) {
 	policy := &ateapipb.EgressPolicy{Metadata: &ateapipb.ResourceMetadata{Atespace: atespace, Name: "default"}}
-	chain := append([]egresspolicy.Compiler{defaultEgressPolicyCompiler{access: access, controlPlaneURL: controlPlaneURL, clusterDomain: clusterDomain}}, compilers...)
+	chain := append([]egresspolicy.Compiler{defaultEgressPolicyCompiler{access: access, controlPlaneURL: controlPlaneURL, gatewayURL: gatewayURL, clusterDomain: clusterDomain}}, compilers...)
 	for _, compiler := range chain {
 		input := egresspolicy.Input{Atespace: atespace, GatewayTargets: slices.Clone(access.TokenPassthroughTargets)}
 		if err := compiler.Compile(ctx, input, policy); err != nil {
@@ -188,7 +220,7 @@ func compileActorEgressPolicy(ctx context.Context, atespace string, access egres
 	}
 	// Only the control-plane URLs the revision lists: the current URL alone
 	// must not open the control plane to a revision that never named it.
-	onControlPlane, err := controlPlaneHostMatcher(controlPlaneURL, clusterDomain)
+	onControlPlane, err := runtimeOriginMatcher(controlPlaneURL, gatewayURL, clusterDomain)
 	if err != nil {
 		return nil, err
 	}

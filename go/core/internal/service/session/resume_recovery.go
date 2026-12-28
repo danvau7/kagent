@@ -91,9 +91,11 @@ func (w *ActorWorkflow) resumeRecoveryPending() int {
 	return len(w.resumePending)
 }
 
-// runResumeRecoveries owns this replica's recoveries until shutdown. Waiting
+// RunResumeRecoveries owns this replica's recoveries until shutdown. Waiting
 // retries hold no attempt slot; shutdown cancels and waits for active attempts.
-func (w *ActorWorkflow) runResumeRecoveries(ctx context.Context) {
+// Run it once per workflow. Start includes this consumer for combined mode;
+// a gateway runs it independently of durable idle-maintenance workers.
+func (w *ActorWorkflow) RunResumeRecoveries(ctx context.Context) {
 	slots := make(chan struct{}, resumeRecoveryConcurrency)
 	var workers sync.WaitGroup
 	defer workers.Wait()

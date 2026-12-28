@@ -23,7 +23,7 @@ func (c *Client) CheckActorEgressPolicy(ctx context.Context, atespace, revision 
 	if err != nil {
 		return fmt.Errorf("load intended actor egress: %w", err)
 	}
-	_, err = compileActorEgressPolicy(ctx, atespace, access, c.cfg.ControlPlaneURL, c.cfg.ClusterDomain, c.cfg.EgressPolicyCompilers)
+	_, err = compileActorEgressPolicy(ctx, atespace, access, c.cfg.ControlPlaneURL, c.cfg.ClusterDomain, c.cfg.EgressPolicyCompilers, c.cfg.GatewayURL)
 	return err
 }
 
@@ -49,7 +49,7 @@ func (c *Client) EnsureActorEgressPolicy(ctx context.Context, atespace, name, re
 		if err != nil {
 			return fmt.Errorf("load intended actor egress: %w", err)
 		}
-		policy, chainErr := compileActorEgressPolicy(ctx, atespace, access, c.cfg.ControlPlaneURL, c.cfg.ClusterDomain, c.cfg.EgressPolicyCompilers)
+		policy, chainErr := compileActorEgressPolicy(ctx, atespace, access, c.cfg.ControlPlaneURL, c.cfg.ClusterDomain, c.cfg.EgressPolicyCompilers, c.cfg.GatewayURL)
 		if chainErr == nil {
 			chainErr = rejected
 		}

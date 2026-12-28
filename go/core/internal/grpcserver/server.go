@@ -53,6 +53,8 @@ const (
 )
 
 type Config struct {
+	// GatewayOnly exposes A2A and health without the management or runtime APIs.
+	GatewayOnly      bool
 	BootstrapService *bootstrap.Service
 	SandboxService   *sandbox.Service
 	BindAddress      string
@@ -108,8 +110,14 @@ func New(config Config) (*Server, error) {
 	if config.MaxMessageBytes <= 0 {
 		config.MaxMessageBytes = DefaultMaxMessageSize
 	}
-	if config.SystemService == nil {
+	if !config.GatewayOnly && config.SystemService == nil {
 		return nil, fmt.Errorf("system service is required")
+	}
+	if config.GatewayOnly && config.A2AHandler == nil {
+		return nil, fmt.Errorf("gateway mode requires an A2A handler")
+	}
+	if config.GatewayOnly && config.RegisterServices != nil {
+		return nil, fmt.Errorf("gateway mode does not register management extensions")
 	}
 	if config.MethodPolicies == nil {
 		config.MethodPolicies = DefaultMethodPolicies()
@@ -154,26 +162,28 @@ func New(config Config) (*Server, error) {
 	grpcServer := grpc.NewServer(serverOptions...)
 	healthServer := health.NewServer()
 	grpc_health_v1.RegisterHealthServer(grpcServer, healthServer)
-	apiv1.RegisterSystemServiceServer(grpcServer, newSystemServer(config.SystemService, config.WorkerPoolService, config.MaxMessageBytes))
-	apiv1.RegisterAgentServiceServer(grpcServer, newAgentServer(config.AgentService, config.MaxMessageBytes))
-	runtimev1.RegisterBootstrapServiceServer(grpcServer, &bootstrapServer{service: config.BootstrapService})
-	apiv1.RegisterAgentIdentityServiceServer(grpcServer, &agentIdentityServer{service: config.AgentIdentityService})
-	apiv1.RegisterAgentTemplateServiceServer(grpcServer, newAgentTemplateServer(config.AgentTemplateService, config.MaxMessageBytes))
-	apiv1.RegisterHarnessServiceServer(grpcServer, newHarnessServer(config.HarnessService, config.MaxMessageBytes))
-	apiv1.RegisterSandboxServiceServer(grpcServer, &sandboxServer{service: config.SandboxService})
-	guestServer := &sandboxGuestServer{service: config.SandboxService}
-	guestpb.RegisterProcessServiceServer(grpcServer, guestServer)
-	guestpb.RegisterFileSystemServiceServer(grpcServer, guestServer)
-	apiv1.RegisterSandboxTemplateServiceServer(grpcServer, &sandboxTemplateServer{service: config.SandboxTemplateService, maxMessageBytes: config.MaxMessageBytes})
-	apiv1.RegisterEgressPolicyServiceServer(grpcServer, &egressPolicyServer{service: config.EgressPolicyService, maxMessageBytes: config.MaxMessageBytes})
-	apiv1.RegisterModelServiceServer(grpcServer, newModelServer(config.ModelService, config.MaxMessageBytes))
-	apiv1.RegisterToolServiceServer(grpcServer, newToolServer(config.ToolService, config.MaxMessageBytes))
-	apiv1.RegisterPromptTemplateServiceServer(grpcServer, newPromptTemplateServer(config.PromptTemplateService))
-	runtimev1.RegisterMemoryServiceServer(grpcServer, newMemoryServer(config.MemoryService))
-	runtimev1.RegisterTaskStoreServiceServer(grpcServer, &taskStoreServer{service: config.TaskStoreService})
-	apiv1.RegisterSessionServiceServer(grpcServer, &sessionServer{service: config.SessionService})
-	apiv1.RegisterScheduledRunServiceServer(grpcServer, &scheduledRunServer{service: config.ScheduledRunService})
-	apiv1.RegisterCheckpointServiceServer(grpcServer, &checkpointServer{service: config.CheckpointService})
+	if !config.GatewayOnly {
+		apiv1.RegisterSystemServiceServer(grpcServer, newSystemServer(config.SystemService, config.WorkerPoolService, config.MaxMessageBytes))
+		apiv1.RegisterAgentServiceServer(grpcServer, newAgentServer(config.AgentService, config.MaxMessageBytes))
+		runtimev1.RegisterBootstrapServiceServer(grpcServer, &bootstrapServer{service: config.BootstrapService})
+		apiv1.RegisterAgentIdentityServiceServer(grpcServer, &agentIdentityServer{service: config.AgentIdentityService})
+		apiv1.RegisterAgentTemplateServiceServer(grpcServer, newAgentTemplateServer(config.AgentTemplateService, config.MaxMessageBytes))
+		apiv1.RegisterHarnessServiceServer(grpcServer, newHarnessServer(config.HarnessService, config.MaxMessageBytes))
+		apiv1.RegisterSandboxServiceServer(grpcServer, &sandboxServer{service: config.SandboxService})
+		guestServer := &sandboxGuestServer{service: config.SandboxService}
+		guestpb.RegisterProcessServiceServer(grpcServer, guestServer)
+		guestpb.RegisterFileSystemServiceServer(grpcServer, guestServer)
+		apiv1.RegisterSandboxTemplateServiceServer(grpcServer, &sandboxTemplateServer{service: config.SandboxTemplateService, maxMessageBytes: config.MaxMessageBytes})
+		apiv1.RegisterEgressPolicyServiceServer(grpcServer, &egressPolicyServer{service: config.EgressPolicyService, maxMessageBytes: config.MaxMessageBytes})
+		apiv1.RegisterModelServiceServer(grpcServer, newModelServer(config.ModelService, config.MaxMessageBytes))
+		apiv1.RegisterToolServiceServer(grpcServer, newToolServer(config.ToolService, config.MaxMessageBytes))
+		apiv1.RegisterPromptTemplateServiceServer(grpcServer, newPromptTemplateServer(config.PromptTemplateService))
+		runtimev1.RegisterMemoryServiceServer(grpcServer, newMemoryServer(config.MemoryService))
+		runtimev1.RegisterTaskStoreServiceServer(grpcServer, &taskStoreServer{service: config.TaskStoreService})
+		apiv1.RegisterSessionServiceServer(grpcServer, &sessionServer{service: config.SessionService})
+		apiv1.RegisterScheduledRunServiceServer(grpcServer, &scheduledRunServer{service: config.ScheduledRunService})
+		apiv1.RegisterCheckpointServiceServer(grpcServer, &checkpointServer{service: config.CheckpointService})
+	}
 	a2apb.RegisterA2AServiceServer(grpcServer, a2agrpc.NewHandler(config.A2AHandler))
 	// After core's own, so reflection sees them and a consumer registering a
 	// duplicate service name panics here rather than silently taking over.

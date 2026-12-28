@@ -21,9 +21,9 @@ func TestCheckConfigAllowsUnsignedPush(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "database-url"), []byte("postgres://localhost/kagent"), 0o600))
 	const database = "database: {owner: {urlFile: database-url, role: kagent_owner}, readWrite: {urlFile: database-url, role: kagent_readwrite}}\n"
 	require.NoError(t, os.WriteFile(path, []byte(database), 0o600))
-	require.NoError(t, run(path, true, ""))
+	require.NoError(t, run(path, true, "", "combined"))
 	require.NoError(t, os.WriteFile(path, []byte(database+"push: {signingPrivateKeyFile: missing.pem}\n"), 0o600))
-	require.ErrorContains(t, run(path, true, ""), filepath.Join(dir, "missing.pem"))
+	require.ErrorContains(t, run(path, true, "", "combined"), filepath.Join(dir, "missing.pem"))
 }
 
 func TestCheckConfigAllowsMissingPreviousPushKey(t *testing.T) {
@@ -35,9 +35,9 @@ func TestCheckConfigAllowsMissingPreviousPushKey(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "current.pem"), []byte("-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIHNzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nz\n-----END PRIVATE KEY-----\n"), 0o600))
 	const contents = "database: {owner: {urlFile: database-url, role: kagent_owner}, readWrite: {urlFile: database-url, role: kagent_readwrite}}\npush: {signingPrivateKeyFile: current.pem, previousSigningPrivateKeyFile: previous.pem}\n"
 	require.NoError(t, os.WriteFile(path, []byte(contents), 0o600))
-	require.NoError(t, run(path, true, ""))
+	require.NoError(t, run(path, true, "", "combined"))
 	require.NoError(t, os.Mkdir(filepath.Join(dir, "previous.pem"), 0o700))
-	require.ErrorContains(t, run(path, true, ""), "previous.pem")
+	require.ErrorContains(t, run(path, true, "", "combined"), "previous.pem")
 }
 
 func TestCheckConfigSkipsOwnerFileWhenSkippingMigrations(t *testing.T) {
@@ -46,9 +46,9 @@ func TestCheckConfigSkipsOwnerFileWhenSkippingMigrations(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "readwrite-url"), []byte("postgres://localhost/kagent"), 0o600))
 	const database = "database: {owner: {urlFile: missing-owner-url, role: kagent_owner}, readWrite: {urlFile: readwrite-url, role: kagent_readwrite}"
 	require.NoError(t, os.WriteFile(path, []byte(database+", skipMigrations: true}\n"), 0o600))
-	require.NoError(t, run(path, true, ""))
+	require.NoError(t, run(path, true, "", "combined"))
 	require.NoError(t, os.WriteFile(path, []byte(database+"}\n"), 0o600))
-	require.ErrorContains(t, run(path, true, ""), "missing-owner-url")
+	require.ErrorContains(t, run(path, true, "", "combined"), "missing-owner-url")
 }
 
 func TestControllerAuthenticator(t *testing.T) {
@@ -94,4 +94,19 @@ func TestControllerAuthenticator(t *testing.T) {
 			require.Equal(t, tt.wantUser, session.Principal().ID)
 		})
 	}
+}
+
+func TestGatewayPreflight(t *testing.T) {
+	t.Run("Given gateway mode without owner or signing keys, when configuration is checked, assert that only the runtime database credential is needed", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "controller.yaml")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "readwrite-url"), []byte("postgres://localhost/kagent"), 0o600))
+		const contents = "database: {owner: {urlFile: missing-owner, role: kagent_owner}, readWrite: {urlFile: readwrite-url, role: kagent_readwrite}}\npush: {signingPrivateKeyFile: missing-signing-key}\n"
+		require.NoError(t, os.WriteFile(path, []byte(contents), 0o600))
+		require.NoError(t, run(path, true, "", "gateway"))
+		require.Error(t, run(path, true, "", "combined"))
+	})
+	t.Run("Given an unknown process role, when configuration is checked, assert that startup is rejected before loading files", func(t *testing.T) {
+		require.ErrorContains(t, run("missing-config", true, "", "unknown"), "unsupported process role")
+	})
 }
