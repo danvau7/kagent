@@ -114,6 +114,14 @@ func TestGatewayBoot(t *testing.T) {
 			}
 		}
 		require.True(t, ready, "gateway must become ready")
+		for _, path := range []string{"/health", "/healthz"} {
+			request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+address+path, nil)
+			require.NoError(t, err)
+			response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, response.StatusCode, "probe %s", path)
+			require.NoError(t, response.Body.Close())
+		}
 		transport := a2agrpc.NewGRPCTransport(connection)
 		params := a2aclient.ServiceParams{a2a.SvcParamVersion: {string(a2a.Version)}, "authorization": {"Bearer valid"}}
 		_, err = transport.GetTask(t.Context(), params, &a2a.GetTaskRequest{Tenant: "team-a/assistant", ID: "missing-task"})
