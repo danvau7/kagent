@@ -38,19 +38,26 @@ func main() {
 	path := flag.String("config", "/etc/kagent/controller.yaml", "Controller configuration file")
 	check := flag.Bool("check-config", false, "Validate configuration and referenced files, then exit")
 	level := flag.String("log-level", "", "Override the configured logging level")
+	role := flag.String("role", "combined", "Process role: combined or gateway")
 	flag.Parse()
-	if err := run(*path, *check, *level); err != nil {
+	if err := run(*path, *check, *level, *role); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func run(path string, check bool, level string) error {
+func run(path string, check bool, level, role string) error {
+	if role != "combined" && role != "gateway" {
+		return fmt.Errorf("unsupported process role %q", role)
+	}
 	cfg := &configv1.ControllerConfig{}
 	if err := config.Load(path, cfg); err != nil {
 		return err
 	}
 	config.DefaultController(cfg)
+	if role == "gateway" {
+		cfg.Database.SkipMigrations = true
+	}
 	flag.Visit(func(f *flag.Flag) {
 		if f.Name == "log-level" {
 			cfg.Logging.Level = &level
@@ -60,7 +67,10 @@ func run(path string, check bool, level string) error {
 		return err
 	}
 	config.ResolveControllerPaths(cfg, path)
-	paths := []string{cfg.GetDatabase().GetReadWrite().GetUrlFile(), cfg.GetPush().GetSigningPrivateKeyFile()}
+	paths := []string{cfg.GetDatabase().GetReadWrite().GetUrlFile()}
+	if role == "combined" {
+		paths = append(paths, cfg.GetPush().GetSigningPrivateKeyFile())
+	}
 	// The owner login is unused when migrations are skipped, and its Secret may not be mounted.
 	if !cfg.GetDatabase().GetSkipMigrations() {
 		paths = append(paths, cfg.GetDatabase().GetOwner().GetUrlFile())
@@ -73,15 +83,19 @@ func run(path string, check bool, level string) error {
 			return err
 		}
 	}
-	if path := cfg.GetPush().GetPreviousSigningPrivateKeyFile(); path != "" {
+	if path := cfg.GetPush().GetPreviousSigningPrivateKeyFile(); role == "combined" && path != "" {
 		if _, err := config.ReadSecret(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
-	anthropicSelfHostedSandboxesConfig, err := loadAnthropicSelfHostedSandboxesConfig(os.Getenv) //nolint:forbidigo // Registered integration settings read once at the executable boundary.
-	if err != nil {
-		slog.Default().Error("anthropic self-hosted sandboxes disabled due to invalid configuration", "error", err)
-		anthropicSelfHostedSandboxesConfig = nil
+	var anthropicSelfHostedSandboxesConfig *app.AnthropicSelfHostedSandboxesConfig
+	if role == "combined" {
+		var err error
+		anthropicSelfHostedSandboxesConfig, err = loadAnthropicSelfHostedSandboxesConfig(os.Getenv) //nolint:forbidigo // Registered integration settings read once at the executable boundary.
+		if err != nil {
+			slog.Default().Error("anthropic self-hosted sandboxes disabled due to invalid configuration", "error", err)
+			anthropicSelfHostedSandboxesConfig = nil
+		}
 	}
 	if check {
 		return nil
@@ -98,7 +112,11 @@ func run(path string, check bool, level string) error {
 	// These downward-API inputs describe this pod, not runtime defaults.
 	podTelemetryDefaults(cfg, os.Getenv) //nolint:forbidigo // Private pod identity supplied by Helm.
 	options := app.Options{Authenticator: authenticator, AnthropicSelfHostedSandboxes: anthropicSelfHostedSandboxesConfig}
-	if err := app.Run(ctx, cfg, options); err != nil {
+	runner := app.Run
+	if role == "gateway" {
+		runner = app.RunGateway
+	}
+	if err := runner(ctx, cfg, options); err != nil {
 		slog.Default().ErrorContext(ctx, "controller stopped", "error", err)
 		return err
 	}

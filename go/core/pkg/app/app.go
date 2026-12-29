@@ -30,19 +30,10 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
-	corev1 "k8s.io/api/core/v1"
-	k8sruntime "k8s.io/apimachinery/pkg/runtime"
-	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	typedauth "k8s.io/client-go/kubernetes/typed/authentication/v1"
-	"k8s.io/client-go/tools/clientcmd"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
-	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
-	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	configv1 "github.com/kagent-dev/kagent/go/api/gen/kagent/config/v1"
 	kagentv1alpha3 "github.com/kagent-dev/kagent/go/api/v1alpha3"
@@ -52,9 +43,7 @@ import (
 	scheduledruncontroller "github.com/kagent-dev/kagent/go/core/internal/controller/scheduledrun"
 	"github.com/kagent-dev/kagent/go/core/internal/database"
 	"github.com/kagent-dev/kagent/go/core/internal/grpcserver"
-	authimpl "github.com/kagent-dev/kagent/go/core/internal/httpserver/auth"
 	"github.com/kagent-dev/kagent/go/core/internal/mcp"
-	"github.com/kagent-dev/kagent/go/core/internal/runtimeauth"
 	"github.com/kagent-dev/kagent/go/core/internal/service/agentidentity"
 	"github.com/kagent-dev/kagent/go/core/internal/service/bootstrap"
 	"github.com/kagent-dev/kagent/go/core/internal/service/checkpoint"
@@ -166,6 +155,19 @@ func SetupLogger(level string, opts ...logging.Option) error {
 // fails. It returns the first error rather than exiting, so a library consumer
 // keeps control of how the process ends.
 func Run(ctx context.Context, input *configv1.ControllerConfig, opts Options) error {
+	return run(ctx, input, opts, false)
+}
+
+// RunGateway serves the public invocation path without reconcilers or management
+// APIs. Database migrations belong to the combined controller.
+func RunGateway(ctx context.Context, input *configv1.ControllerConfig, opts Options) error {
+	if opts.SetupWithManager != nil || opts.GRPCServices != nil || len(opts.MethodPolicies) != 0 || opts.MCPExtensions != nil || opts.AnthropicSelfHostedSandboxes != nil {
+		return fmt.Errorf("gateway role does not support controller or API extensions")
+	}
+	return run(ctx, input, opts, true)
+}
+
+func run(ctx context.Context, input *configv1.ControllerConfig, opts Options, gatewayOnly bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if input == nil {
@@ -173,6 +175,9 @@ func Run(ctx context.Context, input *configv1.ControllerConfig, opts Options) er
 	}
 	cfg := proto.Clone(input).(*configv1.ControllerConfig)
 	config.DefaultController(cfg)
+	if gatewayOnly {
+		cfg.Database.SkipMigrations = true
+	}
 	if err := config.Validate(cfg); err != nil {
 		return err
 	}
@@ -197,11 +202,17 @@ func Run(ctx context.Context, input *configv1.ControllerConfig, opts Options) er
 	quiescenceInterval := cfg.GetSessions().GetQuiescenceRecoveryInterval().AsDuration()
 	logger := slog.Default()
 	ctx = logging.IntoContext(ctx, logger)
-	if err := validateHarnessImagesRelease(cfg.GetHarnessImages(), version.Version); err != nil {
-		return err
+	if !gatewayOnly {
+		if err := validateHarnessImagesRelease(cfg.GetHarnessImages(), version.Version); err != nil {
+			return err
+		}
+	}
+	serviceName := "kagent-controller"
+	if gatewayOnly {
+		serviceName = "kagent-gateway"
 	}
 	telemetryOptions := telemetry.Options{Config: config.Telemetry(cfg.GetTelemetry()), Defaults: []attribute.KeyValue{
-		semconv.ServiceName("kagent-controller"), semconv.ServiceNamespace("kagent"), semconv.ServiceVersion(version.Version),
+		semconv.ServiceName(serviceName), semconv.ServiceNamespace("kagent"), semconv.ServiceVersion(version.Version),
 	}}
 	if cfg.GetMetrics().GetBindAddress() != "0" {
 		reader, err := otelprometheus.New(otelprometheus.WithRegisterer(crmetrics.Registry))
@@ -247,6 +258,9 @@ func Run(ctx context.Context, input *configv1.ControllerConfig, opts Options) er
 	defer db.Close()
 	store := database.NewClient(db, cfg.GetDatabase().GetVectorSchema(),
 		database.WithConnectRetry(cfg.GetDatabase().GetPool().GetConnectRetryTimeout().AsDuration()))
+	if gatewayOnly {
+		return runGateway(ctx, cfg, opts, store)
+	}
 	pushSigner, err := sessionsvc.NewPushJWTSigner(ctx, store, sessionsvc.PushJWTSignerConfig{
 		PrivateKeyFile:         cfg.GetPush().GetSigningPrivateKeyFile(),
 		PreviousPrivateKeyFile: cfg.GetPush().GetPreviousSigningPrivateKeyFile(),
@@ -257,79 +271,21 @@ func Run(ctx context.Context, input *configv1.ControllerConfig, opts Options) er
 		return fmt.Errorf("configure push JWT signing: %w", err)
 	}
 
-	kubeConfig, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
-		clientcmd.NewDefaultClientConfigLoadingRules(), &clientcmd.ConfigOverrides{},
-	).ClientConfig()
+	manager, kubeConfig, err := newManager(cfg, opts, cfg.GetKubernetes().GetLeaderElection())
 	if err != nil {
-		return fmt.Errorf("load Kubernetes config: %w", err)
+		return err
 	}
-	// The manager's client is what serves the Harness and AgentTemplate RPCs, so
-	// it needs v1alpha3 in its scheme; the controller-runtime default carries
-	// only the built-in kinds and would fail every one of those calls at runtime
-	// rather than at startup.
-	managerScheme := k8sruntime.NewScheme()
-	utilruntime.Must(clientgoscheme.AddToScheme(managerScheme))
-	utilruntime.Must(kagentv1alpha3.AddToScheme(managerScheme))
-	utilruntime.Must(atev1.AddToScheme(managerScheme))
 	watchNamespaces := cfg.GetKubernetes().GetWatchNamespaces()
-	managerClientOptions := client.Options{}
-	managerCacheOptions := cache.Options{DefaultNamespaces: namespaceCache(watchNamespaces)}
-	if len(watchNamespaces) > 0 {
-		// A namespaced Role cannot list cluster-scoped Namespace objects. Read them
-		// directly so SystemService can fall back to the configured names on a
-		// Forbidden response without a failing Namespace informer blocking startup.
-		managerClientOptions.Cache = &client.CacheOptions{DisableFor: []client.Object{&corev1.Namespace{}}}
-	}
-	metricsOptions := metricsserver.Options{
-		BindAddress:   cfg.GetMetrics().GetBindAddress(),
-		SecureServing: cfg.GetMetrics().GetSecure(),
-	}
-	if metricsOptions.SecureServing {
-		// SecureServing alone only encrypts. The filter authenticates the scraper
-		// with a TokenReview and authorizes it with a SubjectAccessReview on the
-		// /metrics nonResourceURL.
-		metricsOptions.FilterProvider = filters.WithAuthenticationAndAuthorization
-	}
-	var gracefulShutdownTimeout *time.Duration
-	if opts.AnthropicSelfHostedSandboxes != nil {
-		// Finish bounded provisioning and metadata writes before releasing leadership.
-		gracefulShutdownTimeout = new(150 * time.Second)
-	}
-	manager, err := ctrl.NewManager(kubeConfig, ctrl.Options{
-		Scheme:                  managerScheme,
-		Cache:                   managerCacheOptions,
-		Client:                  managerClientOptions,
-		Metrics:                 metricsOptions,
-		LeaderElection:          cfg.GetKubernetes().GetLeaderElection(),
-		LeaderElectionID:        "0e9f6799.kagent.dev",
-		LeaderElectionNamespace: cfg.GetKubernetes().GetNamespace(),
-		GracefulShutdownTimeout: gracefulShutdownTimeout,
-	})
-	if err != nil {
-		return fmt.Errorf("create controller manager: %w", err)
-	}
 	runtime, err := controller.NewRuntime(kubeConfig, watchNamespaces, ctx.Done(), cfg.GetRuntimeDefaults(), cfg.GetHarnessImages())
 	if err != nil {
 		return err
 	}
-	actors, err := substrate.Dial(ctx, substrate.Config{
-		EgressPolicies:        store,
-		EgressPolicyCompilers: opts.EgressPolicyCompilers,
-		ControlPlaneURL:       cfg.GetRuntimeDefaults().GetControlPlaneUrl(),
-		ClusterDomain:         cfg.GetRuntimeDefaults().GetClusterDomain(),
-		AteAPIEndpoint:        cfg.GetSubstrate().GetApiEndpoint(),
-		CAFile:                cfg.GetSubstrate().GetCaFile(),
-		ClientCertFile:        cfg.GetSubstrate().GetClientCertFile(),
-		CallTimeout:           30 * time.Second,
-	})
+	access, err := newRuntimeAccess(ctx, cfg, opts, store, kubeConfig)
 	if err != nil {
 		return err
 	}
+	actors, actorVerifier := access.actors, access.verifier
 	defer actors.Close()
-	actorVerifier, err := substrate.NewActorJWTVerifier(ctx, cfg.GetSubstrate().GetActorJwtIssuer(), cfg.GetSubstrate().GetCaFile(), substrate.RuntimeJWTAudience)
-	if err != nil {
-		return fmt.Errorf("configure runtime authentication: %w", err)
-	}
 	reconciler, err := controller.NewReconciler(kubeConfig, runtime.Collections, store, actors)
 	if err != nil {
 		return err
@@ -355,16 +311,7 @@ func Run(ctx context.Context, input *configv1.ControllerConfig, opts Options) er
 		return fmt.Errorf("set up RemoteMCPServer discovery: %w", err)
 	}
 
-	authenticator, authorizer := opts.resolve()
-	if machine := cfg.GetServer().GetAuth().GetServiceAccount(); machine != nil {
-		reviewer, err := typedauth.NewForConfig(kubeConfig)
-		if err != nil {
-			return fmt.Errorf("create service-account verifier: %w", err)
-		}
-		authenticator = authimpl.NewServiceAccountProvider(authenticator, reviewer.TokenReviews(), machine.GetAuthority())
-	}
-	authenticator = runtimeauth.NewProvider(authenticator, actorVerifier, store, cfg.GetSubstrate().GetActorJwtIssuer())
-	authorizer = runtimeauth.NewAuthorizer(authorizer, store)
+	authenticator, authorizer := access.authenticator, access.authorizer
 	resourceNamespace := cfg.GetKubernetes().GetNamespace()
 	models := modelservice.NewService(manager.GetClient(), authorizer, resourceNamespace)
 	tools := toolservice.NewService(manager.GetClient(), store, authorizer, resourceNamespace, mcpClient)

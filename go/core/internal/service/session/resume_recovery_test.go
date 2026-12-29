@@ -150,7 +150,7 @@ func TestResumeRecovery(t *testing.T) {
 			workerDone := make(chan struct{})
 			go func() {
 				defer close(workerDone)
-				workflow.runResumeRecoveries(ctx)
+				workflow.RunResumeRecoveries(ctx)
 			}()
 
 			workflow.QueueResumeRecovery(t.Context(), resumeTestSession)
@@ -338,7 +338,7 @@ func newResumeFixture(t *testing.T, actors *resumeTestActors) *resumeFixture {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		workflow.runResumeRecoveries(ctx)
+		workflow.RunResumeRecoveries(ctx)
 	}()
 	t.Cleanup(func() {
 		cancel()
